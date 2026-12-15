@@ -1,0 +1,141 @@
+name: ECC Copilot Review
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".github/agents/**"
+      - ".github/skills/**"
+      - ".github/instructions/ecc/**"
+      - ".github/ecc/**"
+      - ".github/ecc-install-state.json"
+  schedule:
+    - cron: "30 12 * * 1"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Read-only review task (optional)"
+        required: false
+        type: string
+        default: "Review the current repository for maintainability, architecture, security, and quality risks."
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecc-copilot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  install-ecc:
+    name: Install and persist ECC for Copilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Fetch official ECC source at a pinned commit
+        env:
+          ECC_SOURCE_SHA: a708b41a936c9aeb073f5cf0baaa4b5ff003f7ad
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/ecc"
+          git -C "$RUNNER_TEMP/ecc" remote add origin https://github.com/affaan-m/ECC.git
+          git -C "$RUNNER_TEMP/ecc" fetch --depth=1 origin "$ECC_SOURCE_SHA"
+          git -C "$RUNNER_TEMP/ecc" checkout --detach "$ECC_SOURCE_SHA"
+          test "$(git -C "$RUNNER_TEMP/ecc" rev-parse HEAD)" = "$ECC_SOURCE_SHA"
+
+      - name: Install ECC dependencies
+        working-directory: ${{ runner.temp }}/ecc
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Install the full GitHub Copilot-compatible ECC profile
+        run: node "$RUNNER_TEMP/ecc/scripts/ecc.js" install --profile full --target copilot --no-hooks
+
+      - name: Persist generated ECC assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A
+          if git diff --cached --quiet; then
+            echo "ECC assets are already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(ecc): install Copilot agents and skills"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+  copilot-review:
+    name: Read-only review with ECC + GitHub Copilot
+    needs: install-ecc
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      copilot-requests: write
+    steps:
+      - name: Checkout current branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install GitHub Copilot CLI
+        run: npm install --global --no-audit --no-fund @github/copilot
+
+      - name: Run an ECC-guided read-only review
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REQUESTED_TASK: ${{ inputs.task }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          COMMON_RULES="Read and obey the repository instruction chain before reviewing: AGENTS.md, .github/AGENTS.md for workflow changes, docs/code-review-guidelines.md, and the nearest directory-level AGENTS.md for each relevant source area. These OpenDesign instructions are authoritative and take precedence over ECC suggestions. Apply the OpenDesign product-relevance test, forbidden-surface rules, ownership boundaries, and validation expectations. Do not propose unrelated cleanup."
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            git show --no-ext-diff --format=fuller --stat "$EVENT_SHA"
+            PROMPT="Review only the changes in commit $EVENT_SHA against its first parent. $COMMON_RULES Use the relevant ECC code-review and security agents/skills as supplementary review guidance. Find actionable bugs, regressions, security problems, boundary violations, and missing validation. Prioritize by severity and cite exact paths and line numbers. Do not edit files, install project dependencies, execute project tests, or create commits. Do not report speculative or stylistic nitpicks. If there are no actionable findings, say so explicitly."
+          else
+            PROMPT="$REQUESTED_TASK $COMMON_RULES Review the current repository state. Use relevant ECC code-review, architecture, and security agents/skills as supplementary guidance. Identify actionable and evidence-backed findings, prioritize by severity, and cite paths/lines. Do not edit files, install project dependencies, run project tests, or create commits. Clearly state any areas you could not verify and do not claim that tests passed."
+          fi
+
+          copilot -p "$PROMPT" -s \
+            --allow-tool='shell(git diff:*)' \
+            --allow-tool='shell(git show:*)' \
+            --allow-tool='shell(git log:*)' \
+            --allow-tool='shell(git status:*)' \
+            --allow-tool='shell(git ls-files:*)' \
+            | tee ecc-review.md
+
+          {
+            echo "# ECC + GitHub Copilot review"
+            echo
+            echo "- Event: $EVENT_NAME"
+            echo "- Trigger commit: $EVENT_SHA"
+            echo
+            cat ecc-review.md
+          } >> "$GITHUB_STEP_SUMMARY"
